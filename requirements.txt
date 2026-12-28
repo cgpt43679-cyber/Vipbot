@@ -1,3 +1,4 @@
-python-telegram-bot==22.5
-flask==3.1.0
+
+python-telegram-bot22.5
+flask3.1.0
 requests==2.32.3
