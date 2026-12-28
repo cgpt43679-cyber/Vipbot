@@ -1,5 +1,7 @@
 import os
 import json
+import signal
+import asyncio
 import logging
 import threading
 from datetime import datetime, timezone
@@ -58,7 +60,7 @@ flask_app = Flask(__name__)
 @flask_app.route("/")
 @flask_app.route("/health")
 def health():
-    return "OK - Bot is running", 200
+    return "OK - Vipbot is running", 200
 
 def run_flask():
     flask_app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
@@ -67,7 +69,7 @@ def run_flask():
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat = update.effective_chat
-    if not user or not chat:
+    if not user or not chat or not update.message:
         return
 
     user_ref = db.reference(f"users/{user.id}")
@@ -90,27 +92,64 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Namaste {user.first_name or 'User'}! Bot active hai aur Firebase se connected hai."
     )
 
+    if OWNER_ID and not existing and user.id != OWNER_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(
+                    f"New User Registered:\n"
+                    f"Name: {user.first_name or ''}\n"
+                    f"Username: @{user.username or 'N/A'}\n"
+                    f"ID: {user.id}"
+                ),
+            )
+        except Exception as e:
+            logger.warning("Owner notify failed: %s", e)
+
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    if not user or (OWNER_ID and user.id != OWNER_ID):
+    if not user or not update.message:
         return
+    if OWNER_ID and user.id != OWNER_ID:
+        return
+
     users_data = db.reference("users").get() or {}
     count = len(users_data) if isinstance(users_data, dict) else 0
     await update.message.reply_text(f"Bot Live hai. Total registered users: {count}")
 
-# ---------------- MAIN ----------------
-def main():
-    # Flask ko daemon background thread mein start karo
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-
-    # Telegram bot main thread mein run_polling se chalao
+# ---------------- ASYNC BOT RUNNER ----------------
+async def run_bot():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
 
-    logger.info("Starting Telegram polling in MainThread...")
-    app.run_polling(drop_pending_updates=True)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    logger.info("Initializing Telegram application...")
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    logger.info("Telegram polling started cleanly.")
+
+    try:
+        await stop_event.wait()
+    finally:
+        logger.info("Shutting down Telegram bot...")
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+
+def main():
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+    asyncio.run(run_bot())
 
 if __name__ == "__main__":
     main()
